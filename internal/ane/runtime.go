@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -135,6 +136,13 @@ func loadHWXAsset(baseDir, hwxRel string) (hwxAsset, error) {
 	sections, err := BuildSectionsFromHWX(hwxBytes)
 	if err != nil {
 		return hwxAsset{}, fmt.Errorf("build sections: %w", err)
+	}
+	layouts, err := extendedLayouts(hwxBytes, sections)
+	if err != nil {
+		return hwxAsset{}, err
+	}
+	if layouts != nil {
+		return hwxAsset{}, errors.New("extended LOAD is unsupported for chain and tiled programs")
 	}
 	return hwxAsset{
 		hwxBytes:     hwxBytes,

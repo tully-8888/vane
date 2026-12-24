@@ -330,9 +330,9 @@ func BuildSectionsFromHWX(hwx []byte) (map[uint32][]byte, error) {
 		}
 	}
 
-	// Strict ABI v3 surface validation: 2..4 total surfaces, >=1 input, exactly 1 output.
-	if len(surfaces) < 2 || len(surfaces) > MaxSurfaces {
-		return nil, fmt.Errorf("ABI v3 requires 2..%d surfaces, got %d", MaxSurfaces, len(surfaces))
+	// LoadProgram checks more than four surfaces against the engine's GET_CAPS limit.
+	if len(surfaces) < 2 || len(surfaces) > MaxSurfacesAll {
+		return nil, fmt.Errorf("ABI v3 requires 2..%d surfaces, got %d", MaxSurfacesAll, len(surfaces))
 	}
 	var inCount, outCount uint32
 	for _, s := range surfaces {
@@ -609,8 +609,8 @@ func (LinuxTransport) H16Exec(fd int, bufs [][]byte, surfaceCount int, inPlace b
 		}
 		return linuxIoctl(fd, IoctlH16Exec, unsafe.Pointer(&execArgs))
 	}
-	if len(bufs) == 0 {
-		return errors.New("H16Exec requires at least 1 buffer in copy mode")
+	if len(bufs) == 0 || len(bufs) != surfaceCount {
+		return fmt.Errorf("H16Exec copy mode got %d buffers for %d surfaces", len(bufs), surfaceCount)
 	}
 	entries := make([]H16Buffer, len(bufs))
 	for i := range bufs {
@@ -646,12 +646,14 @@ func (LinuxTransport) PageSize() int {
 }
 
 // QueryCaps issues DRM_IOCTL_ANE_GET_CAPS on an open accel fd. When tr
-// implements ExternalSurfaceTransport, it queries the 48-byte GetCapsExt struct
+// implements GetCapsExt, it queries the 48-byte GetCapsExt struct
 // first and populates the H16 surface limits when the kernel fills at least 40
 // bytes (ABI v3 minor 3) and cap_flags when it fills all 48, falling back cleanly
 // to the 32-byte GetCaps ioctl on older kernels.
 func QueryCaps(tr Transport, fd int, path string) (DeviceCaps, error) {
-	if extTr, ok := tr.(ExternalSurfaceTransport); ok {
+	if extTr, ok := tr.(interface {
+		GetCapsExt(int) (GetCapsExtArgs, error)
+	}); ok {
 		extArgs, err := extTr.GetCapsExt(fd)
 		if err == nil {
 			caps := DeviceCaps{
@@ -794,16 +796,69 @@ func DiscoverDevice(tr Transport, devicePath string, expectedChip uint32) (int, 
 	return DiscoverDeviceABI(tr, devicePath, ABIV3, expectedChip)
 }
 
+// The GENERIC section has one entry per surface plus optional scratch.
+// Skip the layout scan when even the entry count fits the legacy wire.
+func extendedLayouts(hwx []byte, sections map[uint32][]byte) ([]hwxSurfaceLayout, error) {
+	if len(sections[SectionGeneric]) <= 0x208+MaxSurfaces*0x30 {
+		return nil, nil
+	}
+	layouts, err := parseHWXSurfaceLayouts(hwx)
+	if err != nil || len(layouts) <= MaxSurfaces {
+		return nil, err
+	}
+	return layouts, nil
+}
+
+type loadSections = [4]struct {
+	Kind uint32
+	Data []byte
+}
+
+type extendedLoadTransport interface {
+	H16LoadExtended(fd int, hwx []byte, sections loadSections, flags uint32) (H16LoadExtArgs, error)
+}
+
+func loadExtended(tr Transport, fd int, hwx []byte, ordered loadSections, layouts []hwxSurfaceLayout) (LoadedProgram, error) {
+	ext, ok := tr.(extendedLoadTransport)
+	if !ok {
+		return LoadedProgram{}, errors.New("transport does not support extended H16_LOAD")
+	}
+	chip, err := ExpectedChipFromHWX(hwx)
+	if err != nil {
+		return LoadedProgram{}, err
+	}
+	caps, err := QueryCaps(tr, fd, "")
+	if err != nil {
+		return LoadedProgram{}, fmt.Errorf("GET_CAPS for extended H16_LOAD: %w", err)
+	}
+	if caps.ChipFamily != chip || caps.ABIVersion != ABIV3 ||
+		uint32(len(layouts)) > caps.H16MaxSurfaces || caps.H16MaxOutputs < 1 {
+		return LoadedProgram{}, fmt.Errorf("extended H16_LOAD needs ABI %d H%d with %d surfaces and 1 output, GET_CAPS reports ABI %d H%d, %d surfaces and %d outputs", ABIV3, chip, len(layouts), caps.ABIVersion, caps.ChipFamily, caps.H16MaxSurfaces, caps.H16MaxOutputs)
+	}
+	args, err := ext.H16LoadExtended(fd, hwx, ordered, LoadFlagSurfaces)
+	if err != nil {
+		return LoadedProgram{}, fmt.Errorf("DRM_IOCTL_ANE_H16_LOAD (extended) failed: %w", err)
+	}
+	if int(args.SurfaceCount) != len(layouts) {
+		return LoadedProgram{}, fmt.Errorf("kernel returned surface_count %d, expected %d", args.SurfaceCount, len(layouts))
+	}
+	sizes := append(args.SurfaceSize[:], args.ExtSurfaceSize[:len(layouts)-MaxSurfaces]...)
+	dirs := append(args.SurfaceDirection[:], args.ExtSurfaceDirection[:len(layouts)-MaxSurfaces]...)
+	for i, layout := range layouts {
+		if sizes[i] == 0 || dirs[i] != layout.direction {
+			return LoadedProgram{}, fmt.Errorf("kernel returned invalid size %d or direction %d for surface %d", sizes[i], dirs[i], i)
+		}
+	}
+	return LoadedProgram{SurfaceCount: len(layouts), SurfaceSizes: sizes, SurfaceDirections: dirs}, nil
+}
+
 // LoadProgram issues DRM_IOCTL_ANE_H16_LOAD with the HWX and 4 host-built LOAD sections.
 func LoadProgram(tr Transport, fd int, hwx []byte, sections map[uint32][]byte) (LoadedProgram, error) {
 	if len(hwx) == 0 {
 		return LoadedProgram{}, errors.New("empty HWX buffer")
 	}
 	kinds := [4]uint32{SectionGeneric, SectionOperation, SectionProcedure, SectionTextProperties}
-	var ordered [4]struct {
-		Kind uint32
-		Data []byte
-	}
+	var ordered loadSections
 	for i, kind := range kinds {
 		data, ok := sections[kind]
 		if !ok {
@@ -816,6 +871,13 @@ func LoadProgram(tr Transport, fd int, hwx []byte, sections map[uint32][]byte) (
 		ordered[i].Data = data
 	}
 
+	layouts, err := extendedLayouts(hwx, sections)
+	if err != nil {
+		return LoadedProgram{}, err
+	}
+	if layouts != nil {
+		return loadExtended(tr, fd, hwx, ordered, layouts)
+	}
 	args, err := tr.H16Load(fd, hwx, ordered)
 	if err != nil {
 		return LoadedProgram{}, fmt.Errorf("DRM_IOCTL_ANE_H16_LOAD failed: %w", err)
@@ -921,7 +983,7 @@ func ComputeLatencyStats(latencies []float64) (minMS, medianMS, p95MS, meanMS fl
 	return minMS, medianMS, p95MS, meanMS
 }
 
-// ExecuteProgram executes a loaded ABI v3 program (1..3 inputs, exactly 1 output surface)
+// ExecuteProgram executes a loaded ABI v3 program (1..15 inputs, exactly 1 output surface)
 // opts.Warmup warmup runs followed by opts.Runs timed runs in copy or in-place mmap mode.
 // Copy mode poisons the output buffer with 0xff before every run.
 func ExecuteProgram(

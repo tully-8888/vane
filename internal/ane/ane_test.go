@@ -2,8 +2,12 @@ package ane
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -332,5 +336,221 @@ func TestStrictABIv3SingleOutputValidation(t *testing.T) {
 	inData := make([]byte, 64)
 	if _, _, err := ExecuteProgram(tr, fd, caps, loaded, [][]byte{inData}, ExecOptions{Runs: 1}); err == nil {
 		t.Fatalf("expected ExecuteProgram to reject 2 output surfaces under strict ABI v3")
+	}
+}
+
+type surfaceTransport struct {
+	*MockTransport
+	caps              GetCapsExtArgs
+	reply             H16LoadExtArgs
+	flags             uint32
+	queries, extended int
+}
+
+func (m *surfaceTransport) GetCapsExt(int) (GetCapsExtArgs, error) {
+	m.queries++
+	return m.caps, nil
+}
+
+func (m *surfaceTransport) H16LoadExtended(fd int, hwx []byte, sections loadSections, flags uint32) (H16LoadExtArgs, error) {
+	m.extended++
+	m.flags = flags
+	for i, s := range sections {
+		if s.Kind != uint32(i+1) || len(s.Data) == 0 {
+			return H16LoadExtArgs{}, syscall.EINVAL
+		}
+	}
+	return m.reply, nil
+}
+
+func surfaceFixture(t *testing.T, n, output int) (*surfaceTransport, []byte, map[uint32][]byte) {
+	t.Helper()
+	tr := &surfaceTransport{
+		MockTransport: NewMockTransport(map[string]MockDeviceSpec{"ane": {ABIVersion: ABIV3, ChipFamily: ChipH17}}, nil),
+		caps:          GetCapsExtArgs{Size: 40, ABIVersion: ABIV3, ChipFamily: ChipH17, H16MaxSurfaces: 16, H16MaxOutputs: 1},
+		reply:         H16LoadExtArgs{SurfaceCount: uint32(n)},
+	}
+	surfs := make([]syntheticSurface, n)
+	for i := range surfs {
+		s := syntheticSurface{1, uint64(64 * (i + 1))}
+		if i == output {
+			s.dir = 2
+		}
+		surfs[i] = s
+		if i < 4 {
+			tr.reply.SurfaceSize[i], tr.reply.SurfaceDirection[i] = s.size, s.dir
+		} else {
+			tr.reply.ExtSurfaceSize[i-4], tr.reply.ExtSurfaceDirection[i-4] = s.size, s.dir
+		}
+	}
+	hwx := buildSyntheticHWX(ChipH17, surfs)
+	secs, err := BuildSectionsFromHWX(hwx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr, hwx, secs
+}
+
+func TestSingleOutputLoadWireAndOrder(t *testing.T) {
+	if ioctlH16LoadSurfaces != 0xc0e86447 || unsafe.Offsetof(H16LoadExtArgs{}.ExtSurfaceSize) != 88 || unsafe.Offsetof(H16LoadExtArgs{}.ExtSurfaceDirection) != 184 {
+		t.Fatal("minor 3 LOAD layout changed")
+	}
+	for _, tc := range []struct{ n, out int }{{2, 1}, {3, 0}, {4, 3}, {5, 4}, {16, 3}} {
+		tr, hwx, secs := surfaceFixture(t, tc.n, tc.out)
+		fd, err := tr.Open("ane")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadProgram(tr, fd, hwx, secs)
+		tr.Close(fd)
+		if err != nil || got.SurfaceCount != tc.n {
+			t.Fatalf("%d surfaces: %+v, %v", tc.n, got, err)
+		}
+		if tc.n <= 4 {
+			if tr.LoadCalls != 1 || tr.extended != 0 || tr.queries != 0 || tr.flags != 0 {
+				t.Fatal("legacy wire changed")
+			}
+		} else if tr.LoadCalls != 0 || tr.extended != 1 || tr.queries != 1 || tr.flags != 1 {
+			t.Fatal("expected one negotiated LOAD_SURFACES")
+		}
+		next := uint32(5)
+		for i := 0; i < tc.n; i++ {
+			id, dir := next, uint32(1)
+			if i == tc.out {
+				id, dir = 4, 2
+			} else {
+				next++
+			}
+			if got.SurfaceSizes[i] != uint64(64*(i+1)) || got.SurfaceDirections[i] != dir {
+				t.Fatalf("surface %d: %+v", i, got)
+			}
+			u32 := binary.LittleEndian.Uint32
+			if u32(secs[SectionGeneric][0x20c+0x30*i:]) != id || u32(secs[SectionOperation][0x10+8*i:]) != uint32(i) || u32(secs[SectionOperation][0x14+8*i:]) != id {
+				t.Fatalf("surface %d missing ID %d or BAR binding", i, id)
+			}
+		}
+	}
+}
+
+func TestExtendedLoadLimits(t *testing.T) {
+	for _, tc := range []struct{ size, surfaces, outputs uint32 }{{39, 16, 1}, {40, 4, 1}, {48, 16, 0}} {
+		tr, hwx, secs := surfaceFixture(t, 5, 4)
+		tr.caps.Size, tr.caps.H16MaxSurfaces, tr.caps.H16MaxOutputs = tc.size, tc.surfaces, tc.outputs
+		if _, err := LoadProgram(tr, 0, hwx, secs); err == nil || !strings.Contains(err.Error(), "GET_CAPS") || tr.LoadCalls+tr.extended != 0 {
+			t.Fatalf("caps %+v: %v", tc, err)
+		}
+	}
+	s := make([]syntheticSurface, 17)
+	for i := range s {
+		s[i] = syntheticSurface{1, 64}
+	}
+	s[0].dir = 2
+	if _, err := BuildSectionsFromHWX(buildSyntheticHWX(ChipH17, s)); err == nil {
+		t.Fatal("accepted 17 surfaces")
+	}
+	// The engine must match the program and report room for it, whichever it is.
+	for _, tc := range []struct {
+		chip, surfaces uint32
+		ok             bool
+	}{{ChipH16, 4, false}, {ChipH17, 16, false}, {ChipH16, 16, true}} {
+		tr, _, _ := surfaceFixture(t, 5, 0)
+		tr.caps.ChipFamily, tr.caps.H16MaxSurfaces = tc.chip, tc.surfaces
+		for i := range s[:5] {
+			s[i].size = uint64(64 * (i + 1))
+		}
+		hwx := buildSyntheticHWX(ChipH16, s[:5])
+		secs, err := BuildSectionsFromHWX(hwx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadProgram(tr, 0, hwx, secs); (err == nil) != tc.ok || tr.LoadCalls != 0 || (tr.extended == 1) != tc.ok {
+			t.Fatalf("H16 program, caps %+v: %v", tc, err)
+		}
+	}
+	s[4].dir = 2
+	if _, err := BuildSectionsFromHWX(buildSyntheticHWX(ChipH17, s[:5])); err == nil {
+		t.Fatal("accepted two outputs")
+	}
+}
+
+func TestExtendedLoadRejectsBadReplyAndUnsupportedPaths(t *testing.T) {
+	tr, hwx, secs := surfaceFixture(t, 5, 4)
+	for _, edit := range []func(*H16LoadExtArgs){
+		func(a *H16LoadExtArgs) { a.SurfaceCount = 4 },
+		func(a *H16LoadExtArgs) { a.SurfaceCount = 17 },
+		func(a *H16LoadExtArgs) { a.ExtSurfaceSize[0] = 0 },
+		func(a *H16LoadExtArgs) { a.ExtSurfaceDirection[0] = 1 },
+	} {
+		bad := *tr
+		edit(&bad.reply)
+		if _, err := LoadProgram(&bad, 0, hwx, secs); err == nil {
+			t.Fatal("accepted invalid extended reply")
+		}
+	}
+	if _, err := loadProgramExternal(tr, 0, hwx, secs, make([]int32, 5)); err == nil || !strings.Contains(err.Error(), "external") {
+		t.Fatalf("external: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "stage.hwx"), hwx, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadDAGChainAssets(&ChainManifest{BaseDir: dir, Stages: []ChainStageSpec{{HWX: "stage.hwx"}}}); err == nil || !strings.Contains(err.Error(), "chain") {
+		t.Fatalf("chain: %v", err)
+	}
+}
+
+func TestScratchIsNotASurface(t *testing.T) {
+	for _, n := range []int{4, 5, 16} {
+		s := make([]syntheticSurface, n+1)
+		for i := range s {
+			s[i] = syntheticSurface{1, 64}
+		}
+		s[0].dir = 2
+		hwx := buildSyntheticHWX(ChipH17, s)
+		// Reuse the last synthetic segment and its BAR as __DATA,__bss.
+		off := bytes.LastIndex(hwx, []byte("__FVMLIB")) - 8
+		copy(hwx[off+8:], "__DATA\x00")
+		copy(hwx[off+72:], "__bss\x00")
+		secs, err := BuildSectionsFromHWX(hwx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layouts, err := extendedLayouts(hwx, secs)
+		if err != nil || (n == 4 && layouts != nil) || (n > 4 && len(layouts) != n) {
+			t.Fatalf("%d surfaces + scratch: %d layouts, %v", n, len(layouts), err)
+		}
+		want := uint32(4 + n)
+		if binary.LittleEndian.Uint32(secs[SectionGeneric][0x20c+0x30*n:]) != want || binary.LittleEndian.Uint32(secs[SectionOperation][0x14+8*n:]) != want {
+			t.Fatalf("scratch ID should be %d", want)
+		}
+	}
+}
+
+func TestExtendedExecBuffers(t *testing.T) {
+	tr, hwx, secs := surfaceFixture(t, 16, 3)
+	fd, err := tr.Open("ane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close(fd)
+	l, err := LoadProgram(tr, fd, hwx, secs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := tr.openFDs[fd]
+	st.loaded = &l
+	for range l.SurfaceSizes {
+		st.surfaces = append(st.surfaces, make([]byte, PageSize16K))
+	}
+	tr.ComputeFn = func(inputs [][]byte, call int) []byte {
+		if len(inputs) != 15 || len(inputs[14]) != 1024 {
+			t.Fatal("missing last input")
+		}
+		return inputs[14]
+	}
+	for _, inPlace := range []bool{false, true} {
+		if _, _, err := ExecuteProgram(tr, fd, DeviceCaps{}, l, nil, ExecOptions{Runs: 1, InPlace: inPlace}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

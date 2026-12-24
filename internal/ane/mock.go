@@ -211,7 +211,7 @@ func (m *MockTransport) H16Load(fd int, hwx []byte, sections [4]struct {
 		return H16LoadArgs{}, syscall.EINVAL
 	}
 	sizes, dirs, err := parseHWXSurfaces(hwx)
-	if err != nil {
+	if err != nil || len(sizes) > MaxSurfaces {
 		return H16LoadArgs{}, syscall.EINVAL
 	}
 	st.loaded = &LoadedProgram{

@@ -136,6 +136,20 @@ func (LinuxTransport) H16LoadExternal(fd int, hwx []byte, sections [4]struct {
 	Kind uint32
 	Data []byte
 }, externalSurfaceFDs []int32) (H16LoadExtArgs, error) {
+	if len(externalSurfaceFDs) > MaxSurfaces {
+		return H16LoadExtArgs{}, errors.New("extended external dma-buf LOAD is unsupported")
+	}
+	return linuxLoadExt(fd, hwx, sections, IoctlH16LoadExt, 0, externalSurfaceFDs)
+}
+
+// Minor 3 ends before the minor 4 dma-buf fields.
+var ioctlH16LoadSurfaces = drmIOC(iocRW, CmdH16Load, unsafe.Offsetof(H16LoadExtArgs{}.ExternalSurfacesPtr))
+
+func (LinuxTransport) H16LoadExtended(fd int, hwx []byte, sections loadSections, flags uint32) (H16LoadExtArgs, error) {
+	return linuxLoadExt(fd, hwx, sections, ioctlH16LoadSurfaces, flags, nil)
+}
+
+func linuxLoadExt(fd int, hwx []byte, sections loadSections, request uintptr, flags uint32, externalSurfaceFDs []int32) (H16LoadExtArgs, error) {
 	var secEntries [4]H16Section
 	for i := range sections {
 		secEntries[i] = H16Section{
@@ -149,13 +163,14 @@ func (LinuxTransport) H16LoadExternal(fd int, hwx []byte, sections [4]struct {
 		HwxSize:      uint64(len(hwx)),
 		SectionsPtr:  uint64(uintptr(unsafe.Pointer(&secEntries[0]))),
 		SectionCount: SectionsCount,
+		Flags:        flags,
 	}
 	if len(externalSurfaceFDs) > 0 {
 		args.Flags = LoadFlagExternalSurfaces
 		args.ExternalSurfacesPtr = uint64(uintptr(unsafe.Pointer(&externalSurfaceFDs[0])))
 		args.ExternalSurfaceCount = uint32(len(externalSurfaceFDs))
 	}
-	err := linuxIoctl(fd, IoctlH16LoadExt, unsafe.Pointer(&args))
+	err := linuxIoctl(fd, request, unsafe.Pointer(&args))
 	runtime.KeepAlive(hwx)
 	runtime.KeepAlive(&sections)
 	runtime.KeepAlive(&secEntries)
@@ -549,8 +564,8 @@ func parseHWXSurfaceLayouts(hwx []byte) ([]hwxSurfaceLayout, error) {
 		cursor += cmdsize
 	}
 
-	if len(rawSurfs) < 2 || len(rawSurfs) > MaxSurfaces {
-		return nil, fmt.Errorf("HWX surface count %d out of range [2, %d]", len(rawSurfs), MaxSurfaces)
+	if len(rawSurfs) < 2 || len(rawSurfs) > MaxSurfacesAll {
+		return nil, fmt.Errorf("HWX surface count %d out of range [2, %d]", len(rawSurfs), MaxSurfacesAll)
 	}
 
 	layouts := make([]hwxSurfaceLayout, len(rawSurfs))
@@ -628,6 +643,13 @@ func loadProgramExternal(
 	sections map[uint32][]byte,
 	extFDs []int32,
 ) (LoadedProgram, error) {
+	layouts, err := extendedLayouts(hwx, sections)
+	if err != nil {
+		return LoadedProgram{}, err
+	}
+	if layouts != nil || len(extFDs) > MaxSurfaces {
+		return LoadedProgram{}, errors.New("extended external dma-buf LOAD is unsupported")
+	}
 	if len(extFDs) == 0 {
 		return LoadProgram(tr, fd, hwx, sections)
 	}
@@ -1745,7 +1767,7 @@ func (m *ExternalMockTransport) H16LoadExternal(fd int, hwx []byte, sections [4]
 	if err != nil {
 		return H16LoadExtArgs{}, syscall.EINVAL
 	}
-	if len(externalSurfaceFDs) != len(sizes) {
+	if len(sizes) > MaxSurfaces || len(externalSurfaceFDs) != len(sizes) {
 		return H16LoadExtArgs{}, syscall.EINVAL
 	}
 	surfaces := make([][]byte, len(sizes))
